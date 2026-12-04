@@ -7,3 +7,4 @@ python-whois==0.9.6
 requests==2.34.2
 tldextract==5.4
 xgboost==3.4.1
+gunicorn
