@@ -1,14 +1,14 @@
-# features.py
+# features.py  (updated: adds dataset-compatible URL features)
 import re
-import tldextract
-from urllib.parse import urlparse
 import socket
 import ssl
-import requests
-import whois
 import time
+from urllib.parse import urlparse
 
-# Regex for pure IPv4 address
+import requests
+import tldextract
+import whois
+
 IP_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 
 SUSPICIOUS_KEYWORDS = [
@@ -16,56 +16,106 @@ SUSPICIOUS_KEYWORDS = [
     "verify", "webscr", "ebayisapi", "paypal", "wp-login", "auth"
 ]
 
+# Words used by the dataset's "NumSensitiveWords" feature
+SENSITIVE_WORDS = ["secure", "account", "webscr", "login",
+                   "ebayisapi", "signin", "banking", "confirm"]
+
+# Exact column order the model is trained on (must match train_tabular.py)
+DATASET_FEATURE_COLUMNS = [
+    'NumDots', 'SubdomainLevel', 'PathLevel', 'UrlLength', 'NumDash',
+    'NumDashInHostname', 'AtSymbol', 'TildeSymbol', 'NumUnderscore',
+    'NumPercent', 'NumQueryComponents', 'NumAmpersand', 'NumHash',
+    'NumNumericChars', 'NoHttps', 'IpAddress', 'DomainInSubdomains',
+    'DomainInPaths', 'HttpsInHostname', 'HostnameLength', 'PathLength',
+    'QueryLength', 'DoubleSlashInPath', 'NumSensitiveWords',
+]
+
+
 def is_ip(hostname: str) -> int:
     return 1 if hostname and IP_RE.match(hostname) else 0
 
+
 def count_digits(s: str) -> int:
     return sum(ch.isdigit() for ch in s)
+
 
 def count_special(s: str) -> int:
     return sum(not ch.isalnum() for ch in s)
 
 
 def safe_urlparse(raw_url: str):
-    """
-    Extremely robust URL parser that NEVER raises 'Invalid IPv6 URL'
-    Handles: [::1], raw IPs, missing scheme, garbage, unbalanced brackets, etc.
-    """
+    """Robust URL parser that never raises 'Invalid IPv6 URL'."""
     if not raw_url or not isinstance(raw_url, str):
         raw_url = ""
     url = raw_url.strip()
-
-    # CRITICAL FIX: Remove square brackets — they trigger Python's aggressive IPv6 parser
-    # This is the #1 cause of "Invalid IPv6 URL" crashes
     url = re.sub(r'[\[\]]', '', url)
 
-    # If already has scheme, try parsing directly
     if url.startswith(('http://', 'https://', 'ftp://')):
         try:
             return urlparse(url)
-        except:
+        except Exception:
             pass
 
-    # Add scheme if missing
     if not url.startswith(('http://', 'https://', 'ftp://')):
-        if url.startswith('www.'):
-            url = 'http://' + url
-        else:
-            url = 'http://' + url
+        url = 'http://' + url
 
-    # Final safe parse
     try:
         return urlparse(url)
-    except:
-        # Absolute last resort — return dummy parsed object
+    except Exception:
         return urlparse("http://invalid.url")
 
 
+# ---------------------------------------------------------------------------
+# NEW: features matching Phishing_Legitimate_full.csv (URL-only subset)
+# ---------------------------------------------------------------------------
+def extract_dataset_features(url: str) -> dict:
+    """Return the 24 URL-only features used by the new model."""
+    url = (url or "").strip()
+    if not url.startswith(('http://', 'https://', 'ftp://')):
+        url = "http://" + url          # the dataset URLs include a scheme
+
+    p = safe_urlparse(url)
+    host = (p.hostname or "").lower()
+    path = p.path or ""
+    query = p.query or ""
+    low = url.lower()
+
+    te = tldextract.extract(url)
+    sub = te.subdomain.lower()
+    dom = te.domain.lower()
+
+    return {
+        "NumDots": url.count("."),
+        "SubdomainLevel": len(sub.split(".")) if sub else 0,
+        "PathLevel": path.count("/"),
+        "UrlLength": len(url),
+        "NumDash": url.count("-"),
+        "NumDashInHostname": host.count("-"),
+        "AtSymbol": int("@" in url),
+        "TildeSymbol": int("~" in url),
+        "NumUnderscore": url.count("_"),
+        "NumPercent": url.count("%"),
+        "NumQueryComponents": len(query.split("&")) if query else 0,
+        "NumAmpersand": url.count("&"),
+        "NumHash": url.count("#"),
+        "NumNumericChars": count_digits(url),
+        "NoHttps": int(p.scheme != "https"),
+        "IpAddress": is_ip(host),
+        "DomainInSubdomains": int(bool(dom) and dom in sub),
+        "DomainInPaths": int(bool(dom) and dom in path.lower()),
+        "HttpsInHostname": int("https" in host),
+        "HostnameLength": len(host),
+        "PathLength": len(path),
+        "QueryLength": len(query),
+        "DoubleSlashInPath": int("//" in path),
+        "NumSensitiveWords": sum(low.count(w) for w in SENSITIVE_WORDS),
+    }
+
+
+# ---------------------------------------------------------------------------
+# OLD features (kept so the previous pipeline still works)
+# ---------------------------------------------------------------------------
 def extract_basic_features(url: str) -> dict:
-    """
-    Fast features that do NOT require network calls.
-    Now 100% safe against malformed URLs.
-    """
     parsed = safe_urlparse(url)
 
     hostname = parsed.hostname or ""
@@ -74,16 +124,11 @@ def extract_basic_features(url: str) -> dict:
     scheme = parsed.scheme or "http"
     full = str(url)
 
-    # Safe TLD extraction (tldextract is very forgiving)
-    te = tldextract.extract(url)  # Better: pass original URL, not just hostname
+    te = tldextract.extract(url)
     subdomain = te.subdomain
-    domain = te.domain
     suffix = te.suffix or "unknown"
 
-    # Fix hostname for port (e.g., example.com:8080 → hostname becomes "example.com:8080")
-    # urlparse keeps port in netloc, so we extract clean hostname without port
     clean_hostname = hostname.split(':')[0] if hostname else ""
-    # Re-check IP on clean hostname
     has_ip = is_ip(clean_hostname)
 
     features = {}
@@ -100,17 +145,15 @@ def extract_basic_features(url: str) -> dict:
     features["num_subdomains"] = len(subdomain.split(".")) if subdomain else 0
     features["has_ip"] = has_ip
     features["uses_https"] = 1 if scheme == "https" else 0
-    features["has_port"] = 1 if ":" in hostname.split("/")[-1].split("?")[0] else 0  # robust port check
+    features["has_port"] = 1 if ":" in hostname.split("/")[-1].split("?")[0] else 0
     features["suspicious_keyword_count"] = sum(1 for kw in SUSPICIOUS_KEYWORDS if kw in full.lower())
     features["tld"] = suffix
     features["digit_ratio"] = features["count_digits"] / (len(full) + 1)
     features["special_ratio"] = features["count_special"] / (len(full) + 1)
-
     return features
 
 
 def safe_get_ssl_age(hostname: str, port: int = 443, timeout: float = 3.0):
-    """Return certificate age in days or None on failure."""
     if not hostname or hostname == "invalid.url":
         return None
     try:
@@ -119,7 +162,7 @@ def safe_get_ssl_age(hostname: str, port: int = 443, timeout: float = 3.0):
             with ctx.wrap_socket(sock, server_hostname=hostname) as ssock:
                 cert = ssock.getpeercert()
                 not_before = ssl.cert_time_to_seconds(cert['notBefore'])
-                age_days = (time.time() - not_before) / (86400)
+                age_days = (time.time() - not_before) / 86400
                 not_after = ssl.cert_time_to_seconds(cert['notAfter'])
                 valid_days_left = (not_after - time.time()) / 86400
                 return {"age_days": age_days, "valid_days_left": valid_days_left}
@@ -128,7 +171,6 @@ def safe_get_ssl_age(hostname: str, port: int = 443, timeout: float = 3.0):
 
 
 def safe_whois_age(domain: str):
-    """Return domain age in days or None."""
     if not domain or domain == "unknown":
         return None
     try:
@@ -138,38 +180,27 @@ def safe_whois_age(domain: str):
             created = created[0] if created else None
         if not created:
             return None
-        age_days = (time.time() - created.timestamp()) / 86400
-        return age_days
+        return (time.time() - created.timestamp()) / 86400
     except Exception:
         return None
 
 
 def extract_network_features(url: str, timeout: float = 3.0) -> dict:
-    """Optional: slow network-based features."""
     parsed = safe_urlparse(url)
     hostname = parsed.hostname or ""
+    result = {"ssl_age_days": None, "ssl_valid_days_left": None,
+              "whois_age_days": None, "status_code": None, "num_redirects": None}
 
-    result = {
-        "ssl_age_days": None,
-        "ssl_valid_days_left": None,
-        "whois_age_days": None,
-        "status_code": None,
-        "num_redirects": None
-    }
-
-    # SSL info
     ssl_info = safe_get_ssl_age(hostname, timeout=timeout)
     if ssl_info:
         result["ssl_age_days"] = ssl_info.get("age_days")
         result["ssl_valid_days_left"] = ssl_info.get("valid_days_left")
 
-    # WHOIS age
     te = tldextract.extract(url)
     domain = ".".join([part for part in [te.domain, te.suffix] if part])
     if domain:
         result["whois_age_days"] = safe_whois_age(domain)
 
-    # HTTP request
     try:
         headers = {"User-Agent": "Mozilla/5.0 (compatible; PhishDetector/1.0)"}
         resp = requests.get(url, timeout=timeout, allow_redirects=True, headers=headers, verify=False)
@@ -177,5 +208,4 @@ def extract_network_features(url: str, timeout: float = 3.0) -> dict:
         result["num_redirects"] = len(resp.history)
     except Exception:
         pass
-
     return result
