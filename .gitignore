@@ -1,3 +1,7 @@
 venv/
 __pycache__/
+*.pycnode_modules/
+__pycache__/
 *.pyc
+.venv/
+venv/
